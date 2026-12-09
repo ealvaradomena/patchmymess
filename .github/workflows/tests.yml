@@ -30,3 +30,73 @@ jobs:
 
       - name: Regression tests
         run: python -m unittest discover -s tests -v
+
+      - name: Native Linux recycling
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          command -v gio
+
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          script = Path("patchmymess").resolve()
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              project = root / "project"
+              project.mkdir()
+
+              data = root / "data"
+              data.mkdir()
+
+              env = dict(os.environ, XDG_DATA_HOME=str(data))
+
+              original = project / "main.py"
+              original.write_bytes(b"original\n")
+
+              archive = project / "recycle-test.zip"
+
+              with zipfile.ZipFile(archive, "w") as z:
+                  z.writestr("main.py", "updated\n")
+                  z.writestr("new.py", "new file\n")
+
+              archive_bytes = archive.read_bytes()
+
+              subprocess.run(
+                  [sys.executable, str(script), str(archive)],
+                  cwd=project,
+                  env=env,
+                  check=True,
+              )
+
+              assert original.read_bytes() == b"updated\n"
+              print("PASS: Existing file updated")
+
+              assert (project / "new.py").read_bytes() == b"new file\n"
+              print("PASS: New file added")
+
+              backups = list(
+                  (project / "_patchmymess").rglob("main.py")
+              )
+              assert len(backups) == 1
+              assert backups[0].read_bytes() == b"original\n"
+              print("PASS: Original contents backed up")
+
+              assert not archive.exists()
+              print("PASS: ZIP removed from project")
+
+              recycled = data / "Trash/files/recycle-test.zip"
+              assert recycled.is_file()
+              print("PASS: ZIP present in Linux Trash")
+
+              assert recycled.read_bytes() == archive_bytes
+              print("PASS: Recycled archive integrity verified")
+
+              print("PASS: Native Linux recycling")
+          PY
