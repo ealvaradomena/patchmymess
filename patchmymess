@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Apply a project-relative ZIP patch, retaining backups of replaced files."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+import unicodedata
+import hashlib
+
+VERSION = '0.3.0'
+BACKUP = '_patchmymess'
+MARKER = '.patchmymess-owner'
+MARKER_CONTENT = b'PatchMyMess backup directory v1\n'
+
+
+def limits():
+    result = []
+    for suffix, default in [('FILES', 5000), ('FILE_BYTES', 10000000), ('TOTAL_BYTES', 100000000)]:
+        name = 'PATCHMYMESS_MAX_' + suffix
+        value = os.environ.get(name, str(default))
+        if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+            raise ValueError(f'Invalid positive integer: {name}')
+        result.append(int(value))
+    return result
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(block)
+    return h.digest()
+
+
+def check_backup(root):
+    k = kind(root)
+    if k == 'missing':
+        return
+    if k != 'directory' or kind(root / MARKER) != 'file' or (root / MARKER).read_bytes() != MARKER_CONTENT:
+        raise ValueError(f'Unrecognized backup directory: {root}')
+
+
+def path_key(name):
+    return unicodedata.normalize('NFC', name).casefold()
+
+
+
+def kind(path):
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return 'missing'
+    if stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0) & 0x400:
+        raise ValueError(f'Link or reparse point: {path}')
+    if stat.S_ISDIR(s.st_mode):
+        return 'directory'
+    if stat.S_ISREG(s.st_mode):
+        return 'file'
+    raise ValueError(f'Unsupported filesystem object: {path}')
+
+
+def inspect_path(root, parts, directory=False):
+    p = root
+    for i, part in enumerate(parts):
+        p = p / part
+        k = kind(p)
+        if k == 'missing':
+            if p.parent.is_dir() and any(path_key(child.name) == path_key(part) for child in p.parent.iterdir()):
+                raise ValueError(f'Ambiguous destination spelling: {p}')
+        else:
+            # Reject alternate spellings and short-name aliases, not just links.
+            matches = [child.name for child in p.parent.iterdir() if path_key(child.name) == path_key(part)]
+            if matches != [part] and not (len(matches) == 1 and unicodedata.normalize('NFC', matches[0]) == unicodedata.normalize('NFC', part)):
+                raise ValueError(f'Ambiguous destination spelling: {p}')
+        expected = 'directory' if i < len(parts)-1 or directory else 'file'
+        if k not in ('missing', expected):
+            raise ValueError(f'Path conflict: {p}')
+    return k
+
+
+def entries(z):
+    seen = {}
+    files = []
+    skipped = 0
+    max_files, max_file, max_total = limits()
+    count = total = 0
+    for info in z.infolist():
+        if not info.is_dir():
+            count += 1
+            total += info.file_size
+            if count > max_files or info.file_size > max_file or total > max_total:
+                raise ValueError('Archive exceeds configured size or file count limit')
+        name = info.orig_filename
+        parts = (name[:-1] if name.endswith('/') else name).split('/')
+        reserved = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'}
+        reserved.update(prefix + digit for prefix in ('COM', 'LPT') for digit in '123456789¹²³')
+        for part in parts:
+            if (not part or part in ('.', '..') or part.endswith((' ', '.'))
+                    or any(ord(c) < 32 or c in '\\:<>"|?*' for c in part)
+                    or part.split('.')[0].rstrip(' ').upper() in reserved):
+                raise ValueError(f'Unsafe ZIP path: {name!r}')
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if (mode not in (0, stat.S_IFREG, stat.S_IFDIR) or info.flag_bits & 1
+                or (mode == stat.S_IFDIR and not info.is_dir())
+                or (mode == stat.S_IFREG and info.is_dir())
+                or (info.is_dir() and info.file_size)):
+            raise ValueError(f'Unsupported ZIP entry: {name!r}')
+        if parts[0].casefold() == BACKUP:
+            raise ValueError(f'Reserved backup path: {name!r}')
+        if any(p.casefold() in ('.git', '__macosx', '.ds_store') for p in parts):
+            skipped += not info.is_dir()
+            continue
+        key = tuple(unicodedata.normalize('NFC', p).casefold() for p in parts)
+        for i in range(1,len(parts)+1):
+            prefix = key[:i]
+            spelling = tuple(parts[:i])
+            directory = i<len(parts) or info.is_dir()
+            previous = seen.get(prefix)
+            if previous and (previous[:2] != (spelling,directory) or (i==len(parts) and previous[2])):
+                raise ValueError(f'Duplicate or conflicting ZIP path: {name!r}')
+            seen[prefix] = (spelling,directory, (i==len(parts)) or bool(previous and previous[2]))
+        if not info.is_dir():
+            files.append((info, tuple(parts)))
+    if not files:
+        raise ValueError('ZIP contains no applicable files')
+    return files, skipped
+
+
+def recycle(path):
+    env = dict(os.environ, PATCHMYMESS_RECYCLE_TARGET=str(path))
+    if os.name == 'nt':
+        cmd = ['powershell.exe','-NoProfile','-NonInteractive','-InputFormat','None','-Command', '$ErrorActionPreference="Stop"; Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:PATCHMYMESS_RECYCLE_TARGET, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)']
+    elif sys.platform == 'darwin':
+        cmd = [
+            'osascript',
+            '-e', 'on run argv',
+            '-e', 'set targetFile to POSIX file (item 1 of argv)',
+            '-e', 'tell application "Finder" to delete targetFile',
+            '-e', 'end run',
+            str(path),
+        ]
+    else:
+        cmd = ['gio','trash',str(path)]
+    try:
+        subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if path.exists():
+            raise OSError('Archive still exists')
+        print(f'Recycled ZIP: {path}')
+    except (OSError, subprocess.CalledProcessError):
+        print(f'Warning: patch succeeded, but recycling failed. Check ZIP: {path}', file=sys.stderr)
+
+
+def mkdirs(path, root, created):
+    if path == root:
+        return
+    mkdirs(path.parent, root, created)
+    if kind(path) == 'missing':
+        path.mkdir()
+        created.append(path)
+    elif kind(path) != 'directory':
+        raise ValueError(f'Not a directory: {path}')
+
+
+def execute_plan(root, z, plan, backup_root, batch):
+    # Stage on the project filesystem so replacements use atomic rename.
+    created = []
+    applied = []
+    with tempfile.TemporaryDirectory(prefix='.pmm-stage-', dir=root) as tmp:
+        stage = Path(tmp)
+        for i,(info,parts,dest,backup) in enumerate(plan):
+            with z.open(info) as src, (stage / str(i)).open('xb') as out:
+                shutil.copyfileobj(src,out)
+            if backup:
+                shutil.copymode(dest,stage / str(i))
+            else:
+                (stage / str(i)).chmod(0o600)
+        try:
+            if any(item[3] for item in plan) and kind(backup_root) == 'missing':
+                backup_root.mkdir()
+                (backup_root / MARKER).write_bytes(MARKER_CONTENT)
+            check_backup(backup_root)
+            for _,parts,dest,backup in plan:
+                if backup:
+                    inspect_path(root,parts)
+                    mkdirs(backup.parent,root,created)
+                    with dest.open('rb') as src, backup.open('xb') as out:
+                        shutil.copyfileobj(src,out)
+                    shutil.copystat(dest,backup)
+                    if digest(dest) != digest(backup):
+                        raise OSError(f'Backup verification failed: {backup}')
+            for i,(_,parts,dest,backup) in enumerate(plan):
+                expected = 'file' if backup else 'missing'
+                if inspect_path(root,parts) != expected:
+                    raise ValueError(f'Destination changed: {dest}')
+                mkdirs(dest.parent,root,created)
+                applied.append((dest,backup,stage / str(i)))
+                os.replace(stage / str(i),dest)
+        except (Exception, KeyboardInterrupt) as exc:
+            failures = []
+            for dest,backup,staged in reversed(applied):
+                if staged.exists():
+                    continue
+                try:
+                    if backup:
+                        restore = stage / ('restore-' + staged.name)
+                        shutil.copy2(backup,restore)
+                        os.replace(restore,dest)
+                    else:
+                        dest.unlink()
+                except OSError as err:
+                    failures.append(f'{dest}: {err}')
+            for directory in reversed(created):
+                if directory == backup_root or backup_root in directory.parents:
+                    continue
+                try:
+                    directory.rmdir()
+                except OSError as err:
+                    failures.append(f'{directory}: {err}')
+            if not applied and batch in created:
+                try:
+                    shutil.rmtree(batch)
+                except OSError as err:
+                    failures.append(f'{batch}: {err}')
+            if failures:
+                raise RuntimeError(f'Rollback incomplete; retain backups in {batch}: {failures}') from exc
+            raise RuntimeError(f'Patch failed; applied changes rolled back. Prepared backups retained if any: {exc}') from exc
+
+
+def configure_output():
+    # Git Bash expects UTF-8 even when native Python uses a Windows code page.
+    git_bash = (os.name == 'nt' and os.environ.get('MSYSTEM', '').startswith(('MINGW', 'MSYS', 'UCRT', 'CLANG'))
+                and not os.environ.get('PYTHONIOENCODING'))
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            if git_bash:
+                stream.reconfigure(encoding='utf-8', errors='backslashreplace')
+            else:
+                stream.reconfigure(errors='backslashreplace')
+
+
+def apply(root, archive, dry=False):
+    configure_output()
+    backup_root = root / BACKUP
+    check_backup(backup_root)
+    with zipfile.ZipFile(archive) as z:
+        files, skipped = entries(z)
+        plan = []
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        batch = backup_root / stamp
+        n = 0
+        while kind(batch) != 'missing':
+            n += 1
+            batch = backup_root / f'{stamp}.{n}'
+        for info, parts in files:
+            dest = root.joinpath(*parts)
+            exists = inspect_path(root, parts) == 'file'
+            if exists and os.path.samefile(dest, archive):
+                raise ValueError('Patch would overwrite its own ZIP archive')
+            if exists and os.name == 'nt' and not dest.stat().st_mode & stat.S_IWRITE:
+                raise ValueError(f'Read-only destination: {dest}')
+            backup = batch.joinpath(*parts) if exists else None
+            plan.append((info, parts, dest, backup))
+        print('Previewing your patch...' if dry else 'Patching your mess...')
+        for _, parts, dest, backup in plan:
+            print(('REPLACE  ' if backup else 'ADD      ') + '/'.join(parts))
+            if backup:
+                print(f'BACKUP   {backup.relative_to(root)}')
+        if dry:
+            if z.testzip() is not None:
+                raise ValueError('Corrupt ZIP')
+        else:
+            execute_plan(root, z, plan, backup_root, batch)
+        replaced = sum(b is not None for _,_,_,b in plan)
+        print('Dry run complete. No files were changed.' if dry else 'Patch complete.')
+        print(f'Replaced:    {replaced}\nAdded:       {len(plan)-replaced}\nBackups:     {replaced}\nSkipped:     {skipped}')
+    if not dry:
+        recycle(archive)
+        print('Done.')
+
+
+def main():
+    configure_output()
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Uses the current directory as project root; searches Downloads if needed. Replaced files are backed up in _patchmymess/. Dry runs and failed patches retain the ZIP. Successful patches attempt to recycle it, never permanently delete it as a fallback.')
+    parser.add_argument('--version','-V',action='version',version=f'PatchMyMess {VERSION}')
+    parser.add_argument('--dry-run',action='store_true',help='validate and preview without modifying files')
+    parser.add_argument('archive')
+    args = parser.parse_args()
+    try:
+        path = Path(args.archive).expanduser()
+        if not path.is_file() and not path.is_absolute():
+            path = Path.home() / 'Downloads' / path
+        if kind(path) != 'file':
+            raise ValueError(f'ZIP file not found or not regular: {path}')
+        apply(Path.cwd().resolve(),path.absolute(),args.dry_run)
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f'PatchMyMess: {exc}',file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
